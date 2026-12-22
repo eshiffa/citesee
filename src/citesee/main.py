@@ -1,5 +1,6 @@
 import sys
 import argparse
+import csv
 import re
 import time
 import requests
@@ -80,9 +81,7 @@ def query_crossref(doi):
 def strip_html_xml(text):
     if not text:
         return ""
-    # Remove paired tags and their contents (US-4.2: "tags and their contents")
     text = re.sub(r'<[^>]+>.*?</[^>]+>', ' ', text, flags=re.DOTALL)
-    # Remove any remaining stray/self-closing tags
     text = re.sub(r'<[^>]+>', ' ', text)
     return text
 
@@ -90,9 +89,10 @@ def strip_html_xml(text):
 def clean_title_text(text):
     text = strip_html_xml(text)
     text = text.lower()
-    text = re.sub(r'[^\w\s]', ' ', text)   # remove punctuation
+    text = re.sub(r'[^\w\s]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text
+
 
 def partial_ratio(a, b):
     """Best SequenceMatcher ratio of `a` against any len(a)-sized window of `b`."""
@@ -107,6 +107,7 @@ def partial_ratio(a, b):
         if r > best:
             best = r
     return best
+
 
 def evaluate_title_signal(citation, api_title):
     if not api_title:
@@ -134,13 +135,10 @@ def evaluate_year_signal(citation, api_year):
     if api_year is None:
         return {"passed": True, "skipped": True, "note": ""}
 
-    # Strip DOIs so digits like 1088 in 10.1088/... aren't treated as years
     citation_no_doi = re.sub(
         r'10\.\d{4,9}/[-._;()/:a-zA-Z0-9]+',
         ' ', citation, flags=re.IGNORECASE
     )
-
-    # Only plausible publication years
     years = re.findall(r'\b(?:18|19|20|21)\d{2}\b', citation_no_doi)
     if not years:
         return {"passed": True, "skipped": True, "note": ""}
@@ -163,7 +161,6 @@ def classify(api_result, citation):
     if status == "error":
         return "Error", api_result.get("note", "")
 
-    # status == "record"
     title_sig = evaluate_title_signal(citation, api_result.get("title"))
     year_sig = evaluate_year_signal(citation, api_result.get("year"))
 
@@ -176,6 +173,82 @@ def classify(api_result, citation):
     if fired:
         return "Flagged", "; ".join(fired)
     return "Verified", ""
+
+
+# --- CSV REPORT (US-5.1 – US-5.5) ---
+
+CSV_HEADER = [
+    "citation", "doi", "status", "note",
+    "duplicate_count", "api_title", "api_year"
+]
+
+
+def sanitize_csv_cell(value):
+    """US-5.4: prevent CSV formula injection."""
+    s = "" if value is None else str(value)
+    if s and s[0] in ('=', '+', '-', '@'):
+        return "'" + s
+    return s
+
+
+def write_csv_report(output_path, unique_dois, unsupported_citations, summary):
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+
+        # Header row for Block 1
+        writer.writerow([sanitize_csv_cell(c) for c in CSV_HEADER])
+
+        # Block 1a: unique DOIs in first-encounter order
+        for doi, data in unique_dois.items():
+            api = data["api_result"]
+            row = [
+                data["citation"],
+                doi,
+                data["status"],
+                data["note"],
+                data["duplicate_count"],
+                api.get("title") if api.get("title") else "",
+                api.get("year") if api.get("year") is not None else "",
+            ]
+            writer.writerow([sanitize_csv_cell(c) for c in row])
+
+        # Block 1b: Unsupported citations in document order
+        for citation in unsupported_citations:
+            row = [
+                citation,
+                "",
+                "Unsupported",
+                "no DOI in citation",
+                1,
+                "",
+                "",
+            ]
+            writer.writerow([sanitize_csv_cell(c) for c in row])
+
+        # Separator row: literal line of seven commas (US-5.1)
+        writer.writerow([""] * 7)
+
+        # Block 2: exactly seven summary rows in fixed order (US-5.5)
+        summary_order = [
+            ("citations_found", summary["citations_found"]),
+            ("unique_dois", summary["unique_dois"]),
+            ("unsupported", summary["unsupported"]),
+            ("verified", summary["verified"]),
+            ("flagged", summary["flagged"]),
+            ("not_found", summary["not_found"]),
+            ("errors", summary["errors"]),
+        ]
+        for metric_name, metric_value in summary_order:
+            row = [
+                "#SUMMARY",
+                metric_name,
+                "",
+                metric_value,
+                "",
+                "",
+                "",
+            ]
+            writer.writerow([sanitize_csv_cell(c) for c in row])
 
 
 def main():
@@ -214,9 +287,9 @@ def main():
         if cleaned and len(cleaned) > 20:
             citations.append(cleaned)
 
-    # Deduplication
+    # Deduplication + keep unsupported citations in document order
     unique_dois = {}
-    unsupported_count = 0
+    unsupported_citations = []
     for citation in citations:
         doi = extract_doi(citation)
         if doi:
@@ -225,7 +298,7 @@ def main():
             else:
                 unique_dois[doi]["duplicate_count"] += 1
         else:
-            unsupported_count += 1
+            unsupported_citations.append(citation)
 
     # Crossref lookup + classification
     print(f"Querying Crossref for {len(unique_dois)} unique DOIs...")
@@ -246,20 +319,36 @@ def main():
 
         time.sleep(PAUSE_BETWEEN_REQUESTS)
 
-    # Debug: show up to 3 flagged notes so we can sanity-check
+    # Single summary object shared by CSV and terminal (US-6.1)
+    summary = {
+        "citations_found": len(citations),
+        "unique_dois": len(unique_dois),
+        "unsupported": len(unsupported_citations),
+        "verified": counts.get("Verified", 0),
+        "flagged": counts.get("Flagged", 0),
+        "not_found": counts.get("Not Found", 0),
+        "errors": counts.get("Error", 0),
+    }
+
+    # Write CSV report
+    output_path = pdf_file.with_name(pdf_file.stem + "_report.csv")
+    write_csv_report(output_path, unique_dois, unsupported_citations, summary)
+    print(f"Wrote CSV report: {output_path.name}")
+
+    # Debug: show up to 3 flagged notes
     if flagged_samples:
         print("Sample flagged rows (debug):")
         for doi, note in flagged_samples:
             print(f"  {doi}: {note}")
 
-    # Terminal summary (spec US-6.1)
-    print(f"Citations found: {len(citations)}")
-    print(f"Unique DOIs: {len(unique_dois)}")
-    print(f"Unsupported: {unsupported_count}")
-    print(f"Verified: {counts.get('Verified', 0)}")
-    print(f"Flagged: {counts.get('Flagged', 0)}")
-    print(f"Not Found: {counts.get('Not Found', 0)}")
-    print(f"Errors: {counts.get('Error', 0)}")
+    # Terminal summary (US-6.1)
+    print(f"Citations found: {summary['citations_found']}")
+    print(f"Unique DOIs: {summary['unique_dois']}")
+    print(f"Unsupported: {summary['unsupported']}")
+    print(f"Verified: {summary['verified']}")
+    print(f"Flagged: {summary['flagged']}")
+    print(f"Not Found: {summary['not_found']}")
+    print(f"Errors: {summary['errors']}")
 
 
 if __name__ == "__main__":
