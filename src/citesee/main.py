@@ -95,7 +95,6 @@ def clean_title_text(text):
 
 
 def partial_ratio(a, b):
-    """Best SequenceMatcher ratio of `a` against any len(a)-sized window of `b`."""
     if not a or not b:
         return 0.0
     if len(a) >= len(b):
@@ -184,7 +183,6 @@ CSV_HEADER = [
 
 
 def sanitize_csv_cell(value):
-    """US-5.4: prevent CSV formula injection."""
     s = "" if value is None else str(value)
     if s and s[0] in ('=', '+', '-', '@'):
         return "'" + s
@@ -195,10 +193,8 @@ def write_csv_report(output_path, unique_dois, unsupported_citations, summary):
     with open(output_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
 
-        # Header row for Block 1
         writer.writerow([sanitize_csv_cell(c) for c in CSV_HEADER])
 
-        # Block 1a: unique DOIs in first-encounter order
         for doi, data in unique_dois.items():
             api = data["api_result"]
             row = [
@@ -212,7 +208,6 @@ def write_csv_report(output_path, unique_dois, unsupported_citations, summary):
             ]
             writer.writerow([sanitize_csv_cell(c) for c in row])
 
-        # Block 1b: Unsupported citations in document order
         for citation in unsupported_citations:
             row = [
                 citation,
@@ -225,10 +220,8 @@ def write_csv_report(output_path, unique_dois, unsupported_citations, summary):
             ]
             writer.writerow([sanitize_csv_cell(c) for c in row])
 
-        # Separator row: literal line of seven commas (US-5.1)
         writer.writerow([""] * 7)
 
-        # Block 2: exactly seven summary rows in fixed order (US-5.5)
         summary_order = [
             ("citations_found", summary["citations_found"]),
             ("unique_dois", summary["unique_dois"]),
@@ -251,6 +244,39 @@ def write_csv_report(output_path, unique_dois, unsupported_citations, summary):
             writer.writerow([sanitize_csv_cell(c) for c in row])
 
 
+def write_fatal_csv(output_path):
+    """US-6.3: fatal Stage 1 error — CSV contains only the summary block."""
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+        rows = [
+            ("#SUMMARY", "citations_found", "", 0, "", "", ""),
+            ("#SUMMARY", "unique_dois", "", 0, "", "", ""),
+            ("#SUMMARY", "unsupported", "", 0, "", "", ""),
+            ("#SUMMARY", "verified", "", 0, "", "", ""),
+            ("#SUMMARY", "flagged", "", 0, "", "", ""),
+            ("#SUMMARY", "not_found", "", 0, "", "", ""),
+            ("#SUMMARY", "errors", "", 0, "", "", ""),
+            ("#SUMMARY", "error_extraction", "", 1, "", "", ""),
+        ]
+        for row in rows:
+            writer.writerow([sanitize_csv_cell(c) for c in row])
+
+
+def fatal_exit(message, output_path):
+    """Print fatal message + zero summary, write fatal CSV, exit(1)."""
+    print(message)
+    write_fatal_csv(output_path)
+    print(f"Wrote CSV report: {output_path.name}")
+    print("Citations found: 0")
+    print("Unique DOIs: 0")
+    print("Unsupported: 0")
+    print("Verified: 0")
+    print("Flagged: 0")
+    print("Not Found: 0")
+    print("Errors: 0")
+    sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description="CiteSee v1.0")
     parser.add_argument("pdf_path", type=str, help="Path to the PDF file to analyze.")
@@ -261,18 +287,18 @@ def main():
         print(f"Error: Could not find file '{pdf_file}'")
         sys.exit(1)
 
+    output_path = pdf_file.with_name(pdf_file.stem + "_report.csv")
+
     try:
         full_text = extract_text(pdf_file)
     except Exception as e:
-        print(f"Error reading PDF: {e}")
-        sys.exit(1)
+        fatal_exit(f"Fatal error: Could not read PDF: {e}", output_path)
 
     heading_pattern = re.compile(r"^\s*(references|bibliography)\s*$",
                                  re.IGNORECASE | re.MULTILINE)
     matches = list(heading_pattern.finditer(full_text))
     if not matches:
-        print("Warning: Could not find a 'References' or 'Bibliography' heading.")
-        sys.exit(1)
+        fatal_exit("Fatal error: Could not find a 'References' or 'Bibliography' section.", output_path)
 
     ref_block = full_text[matches[-1].end():]
     split_pattern = re.compile(
@@ -287,11 +313,13 @@ def main():
         if cleaned and len(cleaned) > 20:
             citations.append(cleaned)
 
-    # Deduplication + keep unsupported citations in document order
     unique_dois = {}
     unsupported_citations = []
     for citation in citations:
-        doi = extract_doi(citation)
+        try:
+            doi = extract_doi(citation)
+        except Exception:
+            doi = None
         if doi:
             if doi not in unique_dois:
                 unique_dois[doi] = {"citation": citation, "duplicate_count": 1}
@@ -300,16 +328,20 @@ def main():
         else:
             unsupported_citations.append(citation)
 
-    # Crossref lookup + classification
     print(f"Querying Crossref for {len(unique_dois)} unique DOIs...")
     counts = {"Verified": 0, "Flagged": 0, "Not Found": 0, "Error": 0}
     flagged_samples = []
 
     for doi in unique_dois:
-        result = query_crossref(doi)
-        unique_dois[doi]["api_result"] = result
+        try:
+            result = query_crossref(doi)
+            status, note = classify(result, unique_dois[doi]["citation"])
+        except Exception as e:
+            result = {"status": "error", "title": None, "year": None,
+                      "note": f"Unexpected error: {e}"}
+            status, note = "Error", result["note"]
 
-        status, note = classify(result, unique_dois[doi]["citation"])
+        unique_dois[doi]["api_result"] = result
         unique_dois[doi]["status"] = status
         unique_dois[doi]["note"] = note
         counts[status] = counts.get(status, 0) + 1
@@ -319,7 +351,6 @@ def main():
 
         time.sleep(PAUSE_BETWEEN_REQUESTS)
 
-    # Single summary object shared by CSV and terminal (US-6.1)
     summary = {
         "citations_found": len(citations),
         "unique_dois": len(unique_dois),
@@ -330,18 +361,14 @@ def main():
         "errors": counts.get("Error", 0),
     }
 
-    # Write CSV report
-    output_path = pdf_file.with_name(pdf_file.stem + "_report.csv")
     write_csv_report(output_path, unique_dois, unsupported_citations, summary)
     print(f"Wrote CSV report: {output_path.name}")
 
-    # Debug: show up to 3 flagged notes
     if flagged_samples:
         print("Sample flagged rows (debug):")
         for doi, note in flagged_samples:
             print(f"  {doi}: {note}")
 
-    # Terminal summary (US-6.1)
     print(f"Citations found: {summary['citations_found']}")
     print(f"Unique DOIs: {summary['unique_dois']}")
     print(f"Unsupported: {summary['unsupported']}")
