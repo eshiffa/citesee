@@ -330,7 +330,6 @@ def main():
 
     print(f"Querying Crossref for {len(unique_dois)} unique DOIs...")
     counts = {"Verified": 0, "Flagged": 0, "Not Found": 0, "Error": 0}
-    flagged_samples = []
 
     for doi in unique_dois:
         try:
@@ -346,9 +345,6 @@ def main():
         unique_dois[doi]["note"] = note
         counts[status] = counts.get(status, 0) + 1
 
-        if status == "Flagged" and len(flagged_samples) < 3:
-            flagged_samples.append((doi, note))
-
         time.sleep(PAUSE_BETWEEN_REQUESTS)
 
     summary = {
@@ -363,11 +359,6 @@ def main():
 
     write_csv_report(output_path, unique_dois, unsupported_citations, summary)
     print(f"Wrote CSV report: {output_path.name}")
-
-    if flagged_samples:
-        print("Sample flagged rows (debug):")
-        for doi, note in flagged_samples:
-            print(f"  {doi}: {note}")
 
     print(f"Citations found: {summary['citations_found']}")
     print(f"Unique DOIs: {summary['unique_dois']}")
